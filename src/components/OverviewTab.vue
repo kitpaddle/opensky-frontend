@@ -9,8 +9,9 @@
 
       <!-- ── Dashboard heading ─────────────────────────────────────── -->
       <div class="dashboard-heading">
-        ESSA DASHBOARD — {{ averages?.kpi?.day_count || 0 }} days / {{ totalEssaFlights.toLocaleString() }} flights
+        ESSA DASHBOARD — {{ averages?.kpi?.ground_day_count ?? averages?.kpi?.day_count ?? 0 }} days / {{ totalEssaFlights.toLocaleString() }} flights
       </div>
+      <div v-if="gapNotice" class="gap-notice" :title="gapReasons">{{ gapNotice }}</div>
 
       <!-- ── Top: KPIs left, Runways right ────────────────────────── -->
       <div class="top-section">
@@ -103,6 +104,22 @@
             </span>
           </div>
           <svg :viewBox="`0 0 ${CW} ${CH}`" class="bar-chart">
+            <defs>
+              <pattern id="gapHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                <rect width="6" height="6" fill="#f7f7f7"/>
+                <line x1="0" y1="0" x2="0" y2="6" stroke="#e4e4e4" stroke-width="2"/>
+              </pattern>
+            </defs>
+            <!-- Days without ground data (ground metrics only) -->
+            <template v-if="hoveredMetric.gap">
+              <g v-for="g in gapRanges" :key="'gap'+g.start">
+                <rect :x="cBarX(g.start)" :y="CT"
+                  :width="cBarX(g.end + 1) - cBarX(g.start)" :height="innerH"
+                  fill="url(#gapHatch)"/>
+                <text :x="(cBarX(g.start) + cBarX(g.end + 1)) / 2" :y="CT - 6"
+                  text-anchor="middle" font-size="8" fill="#999">No ground data</text>
+              </g>
+            </template>
             <!-- Y grid -->
             <g v-for="y in chartGrid" :key="'cg'+y">
               <line :x1="CL" :y1="cYT(y)" :x2="CW-CR" :y2="cYT(y)" stroke="#eee" stroke-width="1"/>
@@ -209,11 +226,12 @@ function fmtKpi(v, precision = 0) {
 const kpiCards = computed(() => {
   const k = averages.value?.kpi
   if (!k) return []
+  // airborne: true = still valid on days without ground data (see ground_gaps)
   return [
-    { key: 'tma',   label: 'TMA Movements',   color: '#000000', avg: k.total_flights, precision: 0, seriesKey: 'total_flights' },
+    { key: 'tma',   label: 'TMA Movements',   color: '#000000', avg: k.total_flights, precision: 0, seriesKey: 'total_flights', airborne: true },
     { key: 'dep',   label: 'ESSA Dep',         color: '#2196F3', avg: k.essa_dep,      precision: 0, seriesKey: 'essa_departures' },
     { key: 'arr',   label: 'ESSA Arr',         color: '#FFC107', avg: k.essa_arr,      precision: 0, seriesKey: 'essa_arrivals' },
-    { key: 'ctr',   label: 'CTR Flights',      color: '#9C27B0', avg: k.ctr_flights,   precision: 1, seriesKey: 'ctr_flights' },
+    { key: 'ctr',   label: 'CTR Flights',      color: '#9C27B0', avg: k.ctr_flights,   precision: 1, seriesKey: 'ctr_flights', airborne: true },
     { key: 'dtax',  label: 'Avg Dep Taxi (min)',color: '#00BCD4', avg: k.dep_taxi_min,  precision: 1, seriesKey: 'dep_taxi_min', unit: 'min' },
     { key: 'atax',  label: 'Avg Arr Taxi (min)',color: '#00BCD4', avg: k.arr_taxi_min,  precision: 1, seriesKey: 'arr_taxi_min', unit: 'min' },
     { key: 'ga',    label: 'Go-Arounds',       color: '#FF9800', avg: k.goarounds,          precision: 1, seriesKey: 'goarounds' },
@@ -278,15 +296,46 @@ function getRwySeries(rwy, op, field) {
   })
 }
 
+// ── Days without ground data ───────────────────────────────────────
+// Runs of consecutive rangeData indexes flagged ground_gap by the API
+const gapRanges = computed(() => {
+  const out = []
+  rangeData.value.forEach((d, i) => {
+    if (!d.ground_gap) return
+    const last = out[out.length - 1]
+    if (last && last.end === i - 1) last.end = i
+    else out.push({ start: i, end: i })
+  })
+  return out
+})
+
+// Ground metrics on gap days are wrong, not low: don't draw them
+function maskGapDays(series) {
+  return series.map((v, i) => (rangeData.value[i]?.ground_gap ? null : v))
+}
+
+const gapNotice = computed(() => {
+  const gaps = averages.value?.ground_gaps || []
+  const n = averages.value?.kpi?.ground_gap_days || 0
+  if (!gaps.length || !n) return ''
+  const fmt = s => new Date(s + 'T12:00:00Z')
+    .toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+  const spans = gaps.map(g => (g.end ? `${fmt(g.start)} – ${fmt(g.end)}` : `since ${fmt(g.start)}`)).join(', ')
+  return `No ground data ${spans} (OpenSky receiver outage): ${n} days left out of the averages, except TMA Movements and CTR Flights`
+})
+const gapReasons = computed(() => (averages.value?.ground_gaps || []).map(g => g.reason).join('\n'))
+
 // ── Hover setters ──────────────────────────────────────────────────
 function setHoverKpi(c) {
+  const series = getKpiSeries(c.seriesKey)
   hoveredMetric.value = {
     label:   c.label,
     color:   c.color,
-    series:  getKpiSeries(c.seriesKey),
+    series:  c.airborne ? series : maskGapDays(series),
     average: c.avg,
     unit:    c.unit || '',
     precision: c.precision,
+    gap:     !c.airborne,
   }
 }
 function setHoverRwy(rwy, op, type) {
@@ -307,7 +356,7 @@ function setHoverRwy(rwy, op, type) {
     series = getRwySeries(rwy, op, 'taxi')
     average = e?.avg_taxi_sec ? e.avg_taxi_sec / 60 : null; unit = 'min'; precision = 1
   }
-  hoveredMetric.value = { label, color, series, average, unit, precision }
+  hoveredMetric.value = { label, color, series: maskGapDays(series), average, unit, precision, gap: true }
 }
 
 // ── Chart geometry ─────────────────────────────────────────────────
@@ -577,6 +626,13 @@ function monthLabel(dateStr, showYear) {
 }
 .pair-avg-val {
   font-size: 1.35rem; font-weight: 700; color: #333;
+}
+
+.gap-notice {
+  text-align: center;
+  font-size: 0.75rem; color: #999;
+  margin: -0.25rem 0 0.5rem;
+  cursor: help;
 }
 
 /* ── Hover chart ── */
